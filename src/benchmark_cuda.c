@@ -24,7 +24,7 @@ void executarBenchmarkCUDA(char *arquivo)
 
     for(int i = 0; i < repeticoes; i++)
     {
-        reduzirRuidoCUDA(audio);
+        reduzirRuidoCUDA(audio, 256);
     }
 
     double fim = omp_get_wtime();

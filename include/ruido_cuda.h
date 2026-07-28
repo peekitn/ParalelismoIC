@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-void reduzirRuidoCUDA(Audio *audio);
+void reduzirRuidoCUDA(Audio *audio, int threadsPorBloco);
 
 #ifdef __cplusplus
 }

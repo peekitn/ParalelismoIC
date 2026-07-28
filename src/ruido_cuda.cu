@@ -3,9 +3,9 @@
 #include <math.h>
 #include <cuda_runtime.h>
 #include <cufft.h>
-
+#include "logger.h"
 #include "ruido_cuda.h"
-#include "ruido.h" 
+#include "ruido.h"  
 
 extern double ruido[TAMANHO_JANELA/2];
 
@@ -75,18 +75,23 @@ __global__ void normalizarCUDA(double *resultado, double *peso, short *amostras,
     }
 }
 
-void reduzirRuidoCUDA(Audio *audio) 
+void reduzirRuidoCUDA(Audio *audio, int threadsPorBloco)
 {
     int total = audio->info.frames * audio->info.channels;
     int passo = TAMANHO_JANELA / 2;
 
     printf("\n===== REDUCAO COM OVERLAP (CUDA) =====\n");
 
+    // 1. Criar eventos para medição (CUDA Events)
+    cudaEvent_t start_pci, stop_pci, start_kernels, stop_kernels;
+    cudaEventCreate(&start_pci); cudaEventCreate(&stop_pci);
+    cudaEventCreate(&start_kernels); cudaEventCreate(&stop_kernels);
+
     short *d_amostras;
     double *d_ruido, *d_resultado, *d_peso, *d_entrada, *d_saida;
     cufftDoubleComplex *d_espectro;
 
-    // Alocacao de memoria na GPU (Device)
+    // Alocação
     cudaMalloc((void**)&d_amostras, total * sizeof(short));
     cudaMalloc((void**)&d_ruido, (TAMANHO_JANELA / 2) * sizeof(double));
     cudaMalloc((void**)&d_resultado, total * sizeof(double));
@@ -98,54 +103,51 @@ void reduzirRuidoCUDA(Audio *audio)
     cudaMemset(d_resultado, 0, total * sizeof(double));
     cudaMemset(d_peso, 0, total * sizeof(double));
 
-    // Copia dados do CPU (Host) para a GPU (Device)
+    // --- MEDIÇÃO: Transferência PCI (Host -> Device) ---
+    cudaEventRecord(start_pci, 0);
     cudaMemcpy(d_amostras, audio->amostras, total * sizeof(short), cudaMemcpyHostToDevice);
     cudaMemcpy(d_ruido, ruido, (TAMANHO_JANELA / 2) * sizeof(double), cudaMemcpyHostToDevice);
+    cudaEventRecord(stop_pci, 0);
+    cudaEventSynchronize(stop_pci);
 
-    // Criação dos planos cuFFT (Transformada de Fourier da Nvidia)
     cufftHandle planoFoward, planoInverse;
     cufftPlan1d(&planoFoward, TAMANHO_JANELA, CUFFT_D2Z, 1);
     cufftPlan1d(&planoInverse, TAMANHO_JANELA, CUFFT_Z2D, 1);
 
-    // Configuracao dos blocos e threads
-    int threadsPorBloco = 256;
     int blocosJanela = (TAMANHO_JANELA + threadsPorBloco - 1) / threadsPorBloco;
     int blocosMetade = ((TAMANHO_JANELA / 2) + threadsPorBloco - 1) / threadsPorBloco;
     int blocosTotal = (total + threadsPorBloco - 1) / threadsPorBloco;
 
-    // Loop principal orquestrado pelo Host, mas executado no Device
+    // --- MEDIÇÃO: Processamento (Kernels + cuFFT) ---
+    cudaEventRecord(start_kernels, 0);
     for (int inicio = 0; inicio <= total - TAMANHO_JANELA; inicio += passo) 
     {
         aplicarJanelaHann<<<blocosJanela, threadsPorBloco>>>(d_entrada, d_amostras, inicio, TAMANHO_JANELA);
-        cudaDeviceSynchronize();
-
         cufftExecD2Z(planoFoward, d_entrada, d_espectro);
-        cudaDeviceSynchronize();
-
         subtracaoEspectral<<<blocosMetade, threadsPorBloco>>>(d_espectro, d_ruido, TAMANHO_JANELA);
-        cudaDeviceSynchronize();
-
         cufftExecZ2D(planoInverse, d_espectro, d_saida);
-        cudaDeviceSynchronize();
-
         overlapAdd<<<blocosJanela, threadsPorBloco>>>(d_saida, d_resultado, d_peso, inicio, TAMANHO_JANELA);
-        cudaDeviceSynchronize();
     }
-
     normalizarCUDA<<<blocosTotal, threadsPorBloco>>>(d_resultado, d_peso, d_amostras, total);
-    cudaDeviceSynchronize();
+    cudaEventRecord(stop_kernels, 0);
+    cudaEventSynchronize(stop_kernels);
 
-    // Traz o áudio finalizado da GPU de volta para a CPU
+    // --- Cálculo dos Tempos ---
+    float pci_ms, kernels_ms;
+    cudaEventElapsedTime(&pci_ms, start_pci, stop_pci);
+    cudaEventElapsedTime(&kernels_ms, start_kernels, stop_kernels);
+
+    // Salvar no CSV (Caminho e variáveis do seu projeto)
+    append_profiling_data("resultados/benchmark.csv", "audio_input.wav", total, threadsPorBloco, (double)kernels_ms/1000.0, (double)pci_ms/1000.0);
+
+    // Traz o áudio de volta
     cudaMemcpy(audio->amostras, d_amostras, total * sizeof(short), cudaMemcpyDeviceToHost);
 
-    // Limpa a memoria da GPU
-    cufftDestroy(planoFoward);
-    cufftDestroy(planoInverse);
-    cudaFree(d_amostras);
-    cudaFree(d_ruido);
-    cudaFree(d_resultado);
-    cudaFree(d_peso);
-    cudaFree(d_entrada);
-    cudaFree(d_saida);
+    // Limpeza
+    cudaEventDestroy(start_pci); cudaEventDestroy(stop_pci);
+    cudaEventDestroy(start_kernels); cudaEventDestroy(stop_kernels);
+    cufftDestroy(planoFoward); cufftDestroy(planoInverse);
+    cudaFree(d_amostras); cudaFree(d_ruido); cudaFree(d_resultado);
+    cudaFree(d_peso); cudaFree(d_entrada); cudaFree(d_saida);
     cudaFree(d_espectro);
 }
