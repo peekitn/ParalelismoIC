@@ -1,0 +1,1 @@
+francisco@alexandre:~/implante-coclear$ python avaliar_qualidade.py audio/freesound_community-interference-radio-tv-data-computer-hard-drive-7122.wav audio/saida_sem_ruido.wav
